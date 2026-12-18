@@ -89,7 +89,12 @@ func (h *ConfigHandler) GetBranding(w http.ResponseWriter, r *http.Request) {
 func (h *ConfigHandler) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 	clientID, _ := r.Context().Value("client_id").(string)
 
-	var req UpdateConfigRequest
+	// Parte da configuração atual: o PUT funciona como atualização parcial.
+	req, err := h.service.CurrentAsRequest(r.Context(), clientID)
+	if err != nil {
+		shared.RespondWithError(w, http.StatusInternalServerError, "Erro ao buscar configurações", err)
+		return
+	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		shared.RespondWithError(w, http.StatusBadRequest, "Corpo da requisição inválido", err)
 		return
@@ -342,7 +347,12 @@ func (h *ConfigHandler) GetConfigByClientID(w http.ResponseWriter, r *http.Reque
 func (h *ConfigHandler) UpdateConfigByClientID(w http.ResponseWriter, r *http.Request) {
 	clientID := chi.URLParam(r, "id")
 
-	var req UpdateConfigRequest
+	// Parte da configuração atual: o PUT funciona como atualização parcial.
+	req, err := h.service.CurrentAsRequest(r.Context(), clientID)
+	if err != nil {
+		shared.RespondWithError(w, http.StatusInternalServerError, "Erro ao buscar configurações", err)
+		return
+	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		shared.RespondWithError(w, http.StatusBadRequest, "Corpo da requisição inválido", err)
 		return

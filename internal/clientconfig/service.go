@@ -9,6 +9,10 @@ import (
 type ConfigService interface {
 	GetByClientID(ctx context.Context, clientID string) (*ClientConfig, error)
 	Update(ctx context.Context, clientID string, req UpdateConfigRequest) (*ClientConfig, error)
+	// CurrentAsRequest devolve a configuração atual (ou a padrão) no formato de
+	// UpdateConfigRequest. O handler decodifica o corpo do PUT por cima dela, assim
+	// campos que o front não enviar mantêm o valor salvo em vez de virarem zero.
+	CurrentAsRequest(ctx context.Context, clientID string) (UpdateConfigRequest, error)
 	GetBySlug(ctx context.Context, slug string) (*PublicClientData, error)
 	UpdateLogo(ctx context.Context, clientID, logoURL string) error
 	UpdateLogoCentral(ctx context.Context, clientID, logoURL string) error
@@ -91,6 +95,10 @@ func (s *configService) Update(ctx context.Context, clientID string, req UpdateC
 	if cfg.Timezone == "" {
 		cfg.Timezone = "America/Sao_Paulo"
 	}
+	// Janela de 0 dias impede qualquer agendamento futuro; nunca é um valor válido.
+	if cfg.MaxAdvanceDays <= 0 {
+		cfg.MaxAdvanceDays = DefaultMaxAdvanceDays
+	}
 
 	err := s.repo.Update(ctx, cfg)
 	if err != nil {
@@ -152,5 +160,52 @@ func (s *configService) GetBrandingByClientID(ctx context.Context, clientID stri
 		ClientConfig: *cfg,
 		ClientName:   name,
 		ClientSlug:   slug,
+	}, nil
+}
+
+// DefaultMaxAdvanceDays é a janela padrão de agendamento (ver migration 000019).
+const DefaultMaxAdvanceDays = 60
+
+func (s *configService) CurrentAsRequest(ctx context.Context, clientID string) (UpdateConfigRequest, error) {
+	cfg, err := s.repo.GetByClientID(ctx, clientID)
+	if err != nil {
+		if !errors.Is(err, ErrConfigNotFound) {
+			return UpdateConfigRequest{}, err
+		}
+		return UpdateConfigRequest{
+			Timezone:                "America/Sao_Paulo",
+			CancellationPolicyHours: 2,
+			MinAdvanceHours:         1,
+			MaxAdvanceDays:          DefaultMaxAdvanceDays,
+			BlockLunchStart:         "12:00:00",
+			BlockLunchEnd:           "13:00:00",
+		}, nil
+	}
+	return UpdateConfigRequest{
+		LogoURL:                     cfg.LogoURL,
+		LogoCentral:                 cfg.LogoCentral,
+		ColorPrimary:                cfg.ColorPrimary,
+		ColorSecondary:              cfg.ColorSecondary,
+		ColorButton:                 cfg.ColorButton,
+		BackgroundType:              cfg.BackgroundType,
+		FontFamily:                  cfg.FontFamily,
+		Address:                     cfg.Address,
+		Neighborhood:                cfg.Neighborhood,
+		City:                        cfg.City,
+		State:                       cfg.State,
+		Phone:                       cfg.Phone,
+		WhatsApp:                    cfg.WhatsApp,
+		Instagram:                   cfg.Instagram,
+		Timezone:                    cfg.Timezone,
+		CancellationPolicyHours:     cfg.CancellationPolicyHours,
+		BookingRequiresLogin:        cfg.BookingRequiresLogin,
+		MinAdvanceHours:             cfg.MinAdvanceHours,
+		MaxAdvanceDays:              cfg.MaxAdvanceDays,
+		IntervalBetweenMinutes:      cfg.IntervalBetweenMinutes,
+		KDSPin:                      cfg.KDSPin,
+		BlockLunchEnabled:           cfg.BlockLunchEnabled,
+		BlockLunchStart:             cfg.BlockLunchStart,
+		BlockLunchEnd:               cfg.BlockLunchEnd,
+		WhatsAppVerificationEnabled: cfg.WhatsAppVerificationEnabled,
 	}, nil
 }

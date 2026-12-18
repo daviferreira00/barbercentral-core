@@ -43,7 +43,7 @@ type JWTConfig struct {
 
 func (d DatabaseConfig) DSN() string {
 	return fmt.Sprintf(
-		"%s:%s@tcp(%s:%s)/%s?parseTime=true&loc=Local&charset=utf8mb4",
+		"%s:%s@tcp(%s:%s)/%s?parseTime=true&loc=Local&charset=utf8mb4&clientFoundRows=true",
 		d.User, d.Password, d.Host, d.Port, d.Name,
 	)
 }

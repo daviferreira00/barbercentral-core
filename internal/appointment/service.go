@@ -429,7 +429,11 @@ func (s *service) GetAvailability(ctx context.Context, slug string, professional
 				slotTime, _ := time.ParseInLocation("2006-01-02 15:04:05", date+" "+currT.Format("15:04:05"), loc)
 
 				minAdvance := now.Add(time.Duration(cfg.MinAdvanceHours) * time.Hour)
-				maxAdvance := now.Add(time.Duration(cfg.MaxAdvanceDays) * 24 * time.Hour)
+				maxDays := cfg.MaxAdvanceDays
+				if maxDays <= 0 { // configs gravadas com 0 por engano bloqueariam toda a agenda
+					maxDays = clientconfig.DefaultMaxAdvanceDays
+				}
+				maxAdvance := now.Add(time.Duration(maxDays) * 24 * time.Hour)
 
 				if slotTime.Before(minAdvance) || slotTime.After(maxAdvance) {
 					collision = true

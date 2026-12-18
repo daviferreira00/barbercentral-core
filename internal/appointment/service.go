@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
 
 	"barbercentral-core/internal/chat"
 	"barbercentral-core/internal/clientconfig"
@@ -85,6 +86,62 @@ func NewService(
 		loyaltyService: loyaltyService,
 		chatService:    chatService,
 	}
+}
+
+// sendWhatsApp envia uma mensagem ao cliente e registra em log se falhar.
+// Falhas não interrompem o fluxo do agendamento.
+func (s *service) sendWhatsApp(ctx context.Context, clientID, appointmentID, phone, msg, kind string) {
+	if _, err := s.chatService.SendMessage(ctx, clientID, chat.SendMessageRequest{
+		ContactNumber: phone,
+		Content:       msg,
+	}); err != nil {
+		log.Error().Err(err).
+			Str("client_id", clientID).
+			Str("appointment_id", appointmentID).
+			Str("kind", kind).
+			Msg("falha ao enviar WhatsApp ao cliente")
+	}
+}
+
+// sendEmail envia um e-mail ao cliente e registra em log se falhar.
+func (s *service) sendEmail(to, subject, body, appointmentID, kind string) {
+	if err := s.emailClient.Send(to, subject, body); err != nil {
+		log.Error().Err(err).
+			Str("appointment_id", appointmentID).
+			Str("kind", kind).
+			Msg("falha ao enviar e-mail ao cliente")
+	}
+}
+
+// formatAppointmentDetails devolve data (dd/mm/aaaa), hora (HH:MM) e serviços separados por vírgula.
+func formatAppointmentDetails(app *EnrichedAppointment) (string, string, string) {
+	dateStr := app.Date
+	if len(dateStr) >= 10 {
+		dateStr = dateStr[:10]
+	}
+	dateFormatted := app.Date
+	if tDate, err := time.Parse("2006-01-02", dateStr); err == nil {
+		dateFormatted = tDate.Format("02/01/2006")
+	}
+	timeFormatted := app.StartTime
+	if len(timeFormatted) >= 5 {
+		timeFormatted = timeFormatted[:5]
+	}
+	servicesStr := ""
+	for i, srv := range app.Services {
+		if i > 0 {
+			servicesStr += ", "
+		}
+		servicesStr += srv.ServiceName
+	}
+	return dateFormatted, timeFormatted, servicesStr
+}
+
+func derefOr(p *string, fallback string) string {
+	if p == nil || *p == "" {
+		return fallback
+	}
+	return *p
 }
 
 func (s *service) SendWhatsAppNotification(ctx context.Context, slug, phone, message string) error {
@@ -194,10 +251,7 @@ func (s *service) UpdateStatus(ctx context.Context, clientID, id, status, userID
 		msg := fmt.Sprintf("Olá, %s! Seu agendamento para o dia %s às %s foi confirmado pelo barbeiro.\n\nProfissional: %s\nServiços: %s",
 			*app.CustomerName, dateFormatted, timeFormatted, app.ProfessionalName, servicesStr)
 
-		_, _ = s.chatService.SendMessage(ctx, clientID, chat.SendMessageRequest{
-			ContactNumber: *app.CustomerPhone,
-			Content:       msg,
-		})
+		s.sendWhatsApp(ctx, clientID, id, *app.CustomerPhone, msg, "status_confirmed")
 	}
 
 	// Notifica cliente se cancelado
@@ -208,7 +262,7 @@ func (s *service) UpdateStatus(ctx context.Context, clientID, id, status, userID
 		if notes != "" {
 			body += fmt.Sprintf("<p><strong>Motivo:</strong> %s</p>", notes)
 		}
-		_ = s.emailClient.Send(*app.CustomerEmail, subject, body)
+		s.sendEmail(*app.CustomerEmail, subject, body, id, "status_cancelled")
 	}
 
 	// Baixa automática de estoque se concluído
@@ -584,7 +638,7 @@ func (s *service) CreatePublic(ctx context.Context, slug string, req CreatePubli
 			}(),
 			cfg.CancellationPolicyHours, cancelToken)
 
-		_ = s.emailClient.Send(req.CustomerEmail, subject, body)
+		s.sendEmail(req.CustomerEmail, subject, body, appID, "booking_created_online")
 	}
 
 	// Envia WhatsApp automático de criação/recebimento
@@ -612,10 +666,7 @@ func (s *service) CreatePublic(ctx context.Context, slug string, req CreatePubli
 		msg := fmt.Sprintf("Olá, %s! Seu agendamento para o dia %s às %s foi realizado com sucesso.\n\nProfissional: %s\nServiços: %s",
 			*enriched.CustomerName, dateFormatted, timeFormatted, enriched.ProfessionalName, servicesStr)
 
-		_, _ = s.chatService.SendMessage(ctx, cfg.ClientID, chat.SendMessageRequest{
-			ContactNumber: *enriched.CustomerPhone,
-			Content:       msg,
-		})
+		s.sendWhatsApp(ctx, cfg.ClientID, appID, *enriched.CustomerPhone, msg, "booking_created_online")
 	}
 
 	return enriched, nil
@@ -898,7 +949,15 @@ func (s *service) Create(ctx context.Context, clientID, userID string, req Creat
 		subject := fmt.Sprintf("Agendamento Confirmado - %s", clientName)
 		body := fmt.Sprintf("<p>Olá %s, seu agendamento para o dia %s às %s foi agendado com sucesso pelo painel.</p>",
 			*req.CustomerName, req.Date, req.StartTime)
-		_ = s.emailClient.Send(*req.CustomerEmail, subject, body)
+		s.sendEmail(*req.CustomerEmail, subject, body, appID, "booking_created_panel")
+	}
+
+	// Envia WhatsApp de confirmação (agendamentos do painel já nascem confirmados)
+	if enriched.CustomerPhone != nil && *enriched.CustomerPhone != "" {
+		dateFormatted, timeFormatted, servicesStr := formatAppointmentDetails(enriched)
+		msg := fmt.Sprintf("Olá, %s! Seu agendamento para o dia %s às %s está confirmado.\n\nProfissional: %s\nServiços: %s",
+			derefOr(enriched.CustomerName, "cliente"), dateFormatted, timeFormatted, enriched.ProfessionalName, servicesStr)
+		s.sendWhatsApp(ctx, clientID, appID, *enriched.CustomerPhone, msg, "booking_created_panel")
 	}
 
 	return enriched, nil
@@ -1045,7 +1104,7 @@ func (s *service) Update(ctx context.Context, clientID, id, userID string, req U
 		subject := "Horário de Agendamento Alterado"
 		body := fmt.Sprintf("<p>Olá %s, seu agendamento foi remarcado.</p><p><strong>Novo Horário:</strong> %s às %s</p>",
 			*app.CustomerName, req.Date, req.StartTime)
-		_ = s.emailClient.Send(*app.CustomerEmail, subject, body)
+		s.sendEmail(*app.CustomerEmail, subject, body, app.ID, "booking_rescheduled")
 	}
 
 	return enriched, nil

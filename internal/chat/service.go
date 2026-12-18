@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
 
 	"barbercentral-core/internal/whatsapp"
 )
@@ -48,18 +49,96 @@ func getEvoCredentials() (string, string) {
 	return url, key
 }
 
+// phoneSeparators separa cadastros com mais de um telefone no mesmo campo
+// (ex.: "11 99999-8888 / 11 98888-7777"). O hífen não entra: faz parte do formato comum.
+var phoneSeparators = strings.NewReplacer("/", ",", ";", ",", "|", ",", " ou ", ",", " OU ", ",", " e ", ",", " E ", ",")
+
+// cleanNumber normaliza o telefone para o formato da Evolution API (só dígitos, com DDI 55).
+// Se o campo tiver mais de um número, usa o primeiro que parecer um telefone válido.
 func cleanNumber(number string) string {
+	for _, part := range strings.Split(phoneSeparators.Replace(number), ",") {
+		if d := digitsOnly(part); len(d) >= 10 {
+			number = part
+			break
+		}
+	}
+	return withCountryCode(digitsOnly(number))
+}
+
+func digitsOnly(number string) string {
 	var clean []rune
 	for _, r := range number {
 		if r >= '0' && r <= '9' {
 			clean = append(clean, r)
 		}
 	}
-	s := string(clean)
+	return string(clean)
+}
+
+func withCountryCode(s string) string {
 	if len(s) == 10 || len(s) == 11 {
 		s = "55" + s
 	}
 	return s
+}
+
+// pickInstance escolhe a instância de WhatsApp usada para envios da barbearia.
+// Prioriza instâncias conectadas (state "open") e, entre elas, a da barbearia
+// (sem profissional vinculado). Se nenhuma estiver conectada, usa a primeira
+// cadastrada e registra um aviso, para manter o comportamento anterior.
+func (s *service) pickInstance(ctx context.Context, clientID string) (*whatsapp.WhatsAppInstance, error) {
+	instances, err := s.waRepo.ListInstancesByClientID(ctx, clientID)
+	if err != nil {
+		return nil, err
+	}
+	if len(instances) == 0 {
+		return nil, fmt.Errorf("sua barbearia não possui nenhum canal de WhatsApp cadastrado ou ativo")
+	}
+
+	var connected []*whatsapp.WhatsAppInstance
+	for i := range instances {
+		if s.connectionState(ctx, instances[i].InstanceName) == "open" {
+			connected = append(connected, &instances[i])
+		}
+	}
+	for _, inst := range connected {
+		if inst.ProfessionalID == nil || *inst.ProfessionalID == "" {
+			return inst, nil
+		}
+	}
+	if len(connected) > 0 {
+		return connected[0], nil
+	}
+
+	log.Warn().Str("client_id", clientID).Str("instance", instances[0].InstanceName).
+		Msg("nenhuma instância de WhatsApp conectada; tentando enviar pela primeira cadastrada")
+	return &instances[0], nil
+}
+
+// connectionState consulta o estado da instância na Evolution API ("open", "close", "connecting").
+// Retorna "" se não for possível consultar.
+func (s *service) connectionState(ctx context.Context, instanceName string) string {
+	evoURL, evoKey := getEvoCredentials()
+	req, err := http.NewRequestWithContext(ctx, "GET", evoURL+"/instance/connectionState/"+instanceName, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("apikey", evoKey)
+
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		log.Warn().Err(err).Str("instance", instanceName).Msg("falha ao consultar estado da instância de WhatsApp")
+		return ""
+	}
+	defer resp.Body.Close()
+
+	var result struct {
+		Instance struct {
+			State string `json:"state"`
+		} `json:"instance"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&result)
+	return result.Instance.State
 }
 
 func (s *service) ListChats(ctx context.Context, clientID string) ([]Chat, error) {
@@ -84,20 +163,10 @@ func (s *service) SendMessage(ctx context.Context, clientID string, req SendMess
 		return nil, fmt.Errorf("número de contato e conteúdo são obrigatórios")
 	}
 
-	// 1. Achar o canal de WhatsApp ativo da barbearia
-	instances, err := s.waRepo.ListInstancesByClientID(ctx, clientID)
+	// 1. Achar o canal de WhatsApp conectado da barbearia
+	activeInst, err := s.pickInstance(ctx, clientID)
 	if err != nil {
 		return nil, err
-	}
-
-	var activeInst *whatsapp.WhatsAppInstance
-	for i := range instances {
-		activeInst = &instances[i]
-		break // usamos a primeira cadastrada
-	}
-
-	if activeInst == nil {
-		return nil, fmt.Errorf("sua barbearia não possui nenhum canal de WhatsApp cadastrado ou ativo")
 	}
 
 	// 2. Chamar Evolution API para disparar a mensagem
@@ -299,20 +368,10 @@ func (s *service) processButtonResponse(ctx context.Context, clientID, contactNu
 }
 
 func (s *service) SendButtonsMessage(ctx context.Context, clientID, number, title, text, footer string) error {
-	// 1. Achar o canal de WhatsApp ativo da barbearia
-	instances, err := s.waRepo.ListInstancesByClientID(ctx, clientID)
+	// 1. Achar o canal de WhatsApp conectado da barbearia
+	activeInst, err := s.pickInstance(ctx, clientID)
 	if err != nil {
 		return err
-	}
-
-	var activeInst *whatsapp.WhatsAppInstance
-	for i := range instances {
-		activeInst = &instances[i]
-		break // usamos a primeira cadastrada
-	}
-
-	if activeInst == nil {
-		return fmt.Errorf("barbearia não possui canal de WhatsApp cadastrado ou ativo")
 	}
 
 	// 2. Chamar Evolution API para enviar botões
@@ -413,20 +472,10 @@ func (s *service) fetchAndSaveProfilePic(instanceName string, number string, cha
 }
 
 func (s *service) SendOTPButtonsMessage(ctx context.Context, clientID, number, title, text, footer, buttonText string) error {
-	// 1. Achar o canal de WhatsApp ativo da barbearia
-	instances, err := s.waRepo.ListInstancesByClientID(ctx, clientID)
+	// 1. Achar o canal de WhatsApp conectado da barbearia
+	activeInst, err := s.pickInstance(ctx, clientID)
 	if err != nil {
 		return err
-	}
-
-	var activeInst *whatsapp.WhatsAppInstance
-	for i := range instances {
-		activeInst = &instances[i]
-		break // usamos a primeira cadastrada
-	}
-
-	if activeInst == nil {
-		return fmt.Errorf("barbearia não possui canal de WhatsApp cadastrado ou ativo")
 	}
 
 	// 2. Chamar Evolution API para enviar botões
